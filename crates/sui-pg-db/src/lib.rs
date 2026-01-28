@@ -4,6 +4,13 @@
 use std::ops::Deref;
 use std::ops::DerefMut;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::task;
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -12,7 +19,6 @@ use diesel::migration::Migration;
 use diesel::migration::MigrationSource;
 use diesel::migration::MigrationVersion;
 use diesel::pg::Pg;
-use diesel_async::RunQueryDsl;
 use diesel_async::async_connection_wrapper::AsyncConnectionWrapper;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::pooled_connection::ManagerConfig;
@@ -21,6 +27,8 @@ use diesel_async::pooled_connection::bb8::PooledConnection;
 use diesel_migrations::EmbeddedMigrations;
 use diesel_migrations::embed_migrations;
 use futures::FutureExt;
+use pin_project::pin_project;
+use pin_project::pinned_drop;
 use tracing::info;
 use url::Url;
 
@@ -65,7 +73,65 @@ pub struct DbArgs {
 }
 
 #[derive(Clone)]
-pub struct Db(Pool<AsyncPgConnectionWithId>);
+pub struct Db {
+    pool: Pool<AsyncPgConnectionWithId>,
+    pool_stats: Arc<PoolStats>,
+}
+
+#[derive(Default)]
+pub struct PoolStats {
+    pub requested: AtomicU64,
+    pub acquired: AtomicU64,
+    pub unacquired_error: AtomicU64,
+    pub unacquired_canceled: AtomicU64,
+}
+
+#[pin_project(PinnedDrop)]
+struct PoolFuture<F> {
+    // True if the connection was acquired, or unacquired due to error or cancellation.
+    completed: Arc<AtomicBool>,
+    pool_stats: Arc<PoolStats>,
+
+    #[pin]
+    inner: F,
+}
+
+impl<F, T, E> Future for PoolFuture<F>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    type Output = Result<T, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+        let completed = self.completed.clone();
+        let pool_stats = self.pool_stats.clone();
+        match self.project().inner.poll(cx) {
+            Poll::Ready(Ok(result)) => {
+                inc_if_false(&completed, &pool_stats.acquired);
+                Poll::Ready(Ok(result))
+            }
+            Poll::Ready(Err(e)) => {
+                inc_if_false(&completed, &pool_stats.unacquired_error);
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[pinned_drop]
+impl<F> PinnedDrop for PoolFuture<F> {
+    fn drop(self: Pin<&mut Self>) {
+        inc_if_false(&self.completed, &self.pool_stats.unacquired_canceled);
+    }
+}
+
+// Ensure the counter is only incremented once per bool instance.
+fn inc_if_false(bool: &AtomicBool, counter: &AtomicU64) {
+    if !bool.swap(true, Ordering::Relaxed) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Wrapper struct over the remote `PooledConnection` type for dealing with the `Store` trait.
 pub struct Connection<'a>(PooledConnection<'a, AsyncPgConnectionWithId>);
@@ -84,28 +150,57 @@ impl Db {
     /// Construct a new DB connection pool talking to the database at `database_url` that supports
     /// write and reads. Instances of [Db] can be cloned to share access to the same pool.
     pub async fn for_write(database_url: Url, config: DbArgs) -> anyhow::Result<Self> {
-        Ok(Self(pool(database_url, config, false).await?))
+        Self::from_pool(database_url, config, false).await
     }
 
     /// Construct a new DB connection pool talking to the database at `database_url` that defaults
     /// to read-only transactions. Instances of [Db] can be cloned to share access to the same
     /// pool.
     pub async fn for_read(database_url: Url, config: DbArgs) -> anyhow::Result<Self> {
-        Ok(Self(pool(database_url, config, true).await?))
+        Self::from_pool(database_url, config, true).await
+    }
+
+    async fn from_pool(database_url: Url, config: DbArgs, read_only: bool) -> anyhow::Result<Self> {
+        Ok(Db {
+            pool: pool(database_url, config, read_only).await?,
+            pool_stats: Default::default(),
+        })
     }
 
     /// Retrieves a connection from the pool. Can fail with a timeout if a connection cannot be
     /// established before the [DbArgs::connection_timeout] has elapsed.
     pub async fn connect(&self) -> anyhow::Result<Connection<'_>> {
-        Ok(Connection(self.0.get().await?))
+        self.pool_stats.requested.fetch_add(1, Ordering::Relaxed);
+        let future = PoolFuture {
+            completed: Default::default(),
+            pool_stats: self.pool_stats.clone(),
+            inner: self.pool.get(),
+        };
+        let completed = future.completed.clone();
+        match future.await {
+            Ok(c) => {
+                inc_if_false(&completed, &self.pool_stats.acquired);
+                Ok(Connection(c))
+            }
+            Err(e) => {
+                inc_if_false(&completed, &self.pool_stats.unacquired_error);
+                Err(e.into())
+            }
+        }
     }
 
     /// Statistics about the connection pool
     pub fn state(&self) -> bb8::State {
-        self.0.state()
+        self.pool.state()
+    }
+
+    pub fn pool_stats(&self) -> &PoolStats {
+        self.pool_stats.as_ref()
     }
 
     async fn clear_database(&self) -> anyhow::Result<()> {
+        use diesel_async::RunQueryDsl;
+
         info!("Clearing the database...");
         let mut conn = self.connect().await?;
         let drop_all_tables = "
@@ -167,7 +262,7 @@ impl Db {
         let merged_migrations = merge_migrations(migrations);
 
         info!("Running migrations ...");
-        let conn = self.0.dedicated_connection().await?;
+        let conn = self.pool.dedicated_connection().await?;
         let mut wrapper: AsyncConnectionWrapper<AsyncPgConnectionWithId> =
             AsyncConnectionWrapper::from(conn);
 
@@ -236,11 +331,11 @@ async fn pool(
     let tls_config = build_tls_config(args.tls_verify_cert, args.tls_ca_cert_path.clone())?;
 
     let mut config = ManagerConfig::default();
-
     config.custom_setup = Box::new(move |url| {
         let tls_config = tls_config.clone();
-
         async move {
+            use diesel_async::RunQueryDsl;
+
             let mut conn = establish_tls_connection(url, tls_config).await?;
 
             if let Some(timeout) = statement_timeout {
@@ -263,7 +358,6 @@ async fn pool(
     });
 
     let manager = AsyncDieselConnectionManager::new_with_config(database_url.as_str(), config);
-
     Ok(Pool::builder()
         .max_size(args.db_connection_pool_size)
         .connection_timeout(args.connection_timeout())
@@ -289,11 +383,51 @@ pub fn merge_migrations(
 
     Migrations(migrations)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temp::TempDb;
+    use anyhow::Error;
     use diesel::prelude::QueryableByName;
     use diesel_async::RunQueryDsl;
+    use tokio::spawn;
+    use tokio::time::timeout;
+
+    struct MetricTest {
+        db: Db,
+        _temp_db: TempDb,
+    }
+
+    impl MetricTest {
+        async fn new(db_connection_timeout: Duration) -> Arc<Self> {
+            let temp_db = TempDb::new().unwrap();
+            let url = temp_db.database().url();
+            let db_args = DbArgs {
+                db_connection_pool_size: 1,
+                db_connection_timeout_ms: db_connection_timeout.as_millis() as u64,
+                ..Default::default()
+            };
+            let db = Db::for_write(url.clone(), db_args).await.unwrap();
+            Arc::new(Self {
+                db,
+                _temp_db: temp_db,
+            })
+        }
+
+        fn pool_stats(&self) -> &PoolStats {
+            self.db.pool_stats.as_ref()
+        }
+
+        async fn select_sleep(&self, duration: Duration) -> Result<(), Error> {
+            let mut conn = self.db.connect().await?;
+            let duration_s = duration.as_secs_f64();
+            diesel::sql_query(format!("SELECT pg_sleep({duration_s});"))
+                .execute(&mut conn)
+                .await?;
+            Ok(())
+        }
+    }
 
     #[tokio::test]
     async fn temp_db_smoketest() {
@@ -445,5 +579,71 @@ mod tests {
                 .await
                 .expect_err("This request should fail because of a timeout");
         }
+    }
+
+    #[tokio::test]
+    async fn test_unacquired_error() {
+        let db_connection_timeout = Duration::from_millis(500);
+        let metric_test = MetricTest::new(db_connection_timeout).await;
+
+        let metric_test_clone = metric_test.clone();
+        let task1 = spawn(async move {
+            metric_test_clone
+                .select_sleep(db_connection_timeout + Duration::from_millis(500))
+                .await
+        });
+        // 1st task takes longer than db_connection_timeout so 2nd task times out
+        let metric_test_clone = metric_test.clone();
+        let task2 = spawn(async move {
+            // sleep duration does not matter because it will never execute
+            metric_test_clone.select_sleep(Duration::ZERO).await
+        });
+        assert!(task1.await.unwrap().is_ok());
+        assert!(task2.await.unwrap().is_err());
+
+        let PoolStats {
+            requested,
+            acquired,
+            unacquired_error,
+            unacquired_canceled,
+        } = metric_test.pool_stats();
+        assert_eq!(requested.load(Ordering::Relaxed), 2);
+        assert_eq!(acquired.load(Ordering::Relaxed), 1);
+        assert_eq!(unacquired_error.load(Ordering::Relaxed), 1);
+        assert_eq!(unacquired_canceled.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn test_unacquired_canceled() {
+        let task_timeout = Duration::from_millis(500);
+        let sleep_timeout = task_timeout + Duration::from_millis(500);
+        let db_connection_timeout = sleep_timeout + Duration::from_millis(500);
+        let metric_test = MetricTest::new(db_connection_timeout).await;
+
+        let metric_test_clone = metric_test.clone();
+        let task1 = spawn(async move {
+            metric_test_clone
+                .select_sleep(db_connection_timeout + Duration::from_millis(500))
+                .await
+        });
+        let metric_test_clone = metric_test.clone();
+        // 1st task takes longer than task_timeout so 2nd task times out
+        let task2 = spawn(async move {
+            // sleep duration does not matter because it will never execute
+            timeout(task_timeout, metric_test_clone.select_sleep(Duration::ZERO)).await
+        });
+        assert!(task1.await.unwrap().is_ok());
+        assert!(task2.await.unwrap().is_err());
+
+        let PoolStats {
+            requested,
+            acquired,
+            unacquired_error,
+            unacquired_canceled,
+        } = metric_test.pool_stats();
+        assert_eq!(requested.load(Ordering::Relaxed), 2);
+        assert_eq!(acquired.load(Ordering::Relaxed), 1);
+        assert_eq!(unacquired_error.load(Ordering::Relaxed), 0);
+        assert_eq!(unacquired_canceled.load(Ordering::Relaxed), 1);
     }
 }

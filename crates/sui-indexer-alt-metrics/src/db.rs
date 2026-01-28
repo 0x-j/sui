@@ -10,7 +10,9 @@ use prometheus::proto::Metric;
 use prometheus::proto::MetricFamily;
 use prometheus::proto::MetricType;
 use prometheus::proto::Summary;
+use std::sync::atomic::Ordering;
 use sui_pg_db::Db;
+use sui_pg_db::PoolStats;
 
 /// Collects information about the database connection pool.
 pub struct DbConnectionStatsCollector {
@@ -71,6 +73,34 @@ impl DbConnectionStatsCollector {
                     &["reason"],
                 ),
             ),
+            (
+                MetricType::COUNTER,
+                desc(
+                    name("connections_requested"),
+                    "Total requested connections from the pool",
+                ),
+            ),
+            (
+                MetricType::COUNTER,
+                desc(
+                    name("connections_acquired"),
+                    "Total requested connections from the pool that have been acquired",
+                ),
+            ),
+            (
+                MetricType::COUNTER,
+                desc(
+                    name("connections_unacquired_error"),
+                    "Total requested connections from the pool that were not acquired due to an error",
+                ),
+            ),
+            (
+                MetricType::COUNTER,
+                desc(
+                    name("connections_unacquired_canceled"),
+                    "Total requested connections from the pool that were not acquired due task cancellation",
+                ),
+            ),
         ];
 
         Self { db, desc }
@@ -84,6 +114,12 @@ impl Collector for DbConnectionStatsCollector {
 
     fn collect(&self) -> Vec<MetricFamily> {
         let state = self.db.state();
+        let PoolStats {
+            requested,
+            acquired,
+            unacquired_error,
+            unacquired_canceled,
+        } = self.db.pool_stats();
         let stats = state.statistics;
 
         vec![
@@ -113,6 +149,16 @@ impl Collector for DbConnectionStatsCollector {
                         stats.connections_closed_idle_timeout as f64,
                     ),
                 ],
+            ),
+            counter(&self.desc[7].1, requested.load(Ordering::Relaxed) as f64),
+            counter(&self.desc[8].1, acquired.load(Ordering::Relaxed) as f64),
+            counter(
+                &self.desc[9].1,
+                unacquired_error.load(Ordering::Relaxed) as f64,
+            ),
+            counter(
+                &self.desc[10].1,
+                unacquired_canceled.load(Ordering::Relaxed) as f64,
             ),
         ]
     }
