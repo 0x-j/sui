@@ -235,9 +235,8 @@ impl TestRunner {
         }
         let effects = self
             .authority_state
-            .wait_for_transaction_execution(&executable, &epoch_store)
-            .await
-            .unwrap();
+            .wait_for_transaction_execution_for_testing(&executable, &epoch_store)
+            .await;
 
         if self.aggressive_pruning_enabled {
             self.authority_state
